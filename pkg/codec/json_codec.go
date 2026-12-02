@@ -595,12 +595,14 @@ func (codec *JsonCodec) assignValue(jsonValue interface{}, target reflect.Value,
 		return codec.assignTuple3Value(jsonValue, target, depth+1)
 	}
 
-	if target.Kind() == reflect.Struct {
-		return codec.assignStructValue(jsonValue, target, depth+1)
+	// Variants before structs: generated variants are structs (one pointer
+	// field per constructor) and must not be decoded field by field.
+	if target.Type().Implements(reflect.TypeOf((*types.VARIANT)(nil)).Elem()) {
+		return codec.assignVariantValue(jsonValue, target, depth+1)
 	}
 
-	if target.Type().Implements(reflect.TypeOf((*types.VARIANT)(nil)).Elem()) {
-		return codec.assignVariantValue(jsonValue, target)
+	if target.Kind() == reflect.Struct {
+		return codec.assignStructValue(jsonValue, target, depth+1)
 	}
 
 	if target.Type().Implements(reflect.TypeOf((*types.ENUM)(nil)).Elem()) {
@@ -1013,33 +1015,88 @@ func (codec *JsonCodec) assignStructValue(jsonValue interface{}, target reflect.
 	return fmt.Errorf("expected object for struct, got %T", jsonValue)
 }
 
-func (codec *JsonCodec) assignVariantValue(jsonValue interface{}, target reflect.Value) error {
-	if m, ok := jsonValue.(map[string]interface{}); ok {
-		tag, hasTag := m["tag"].(string)
-		if !hasTag {
-			return fmt.Errorf("variant missing tag field")
-		}
-
-		// For other variant types, try to use built-in UnmarshalJSON if available
-		if target.Type().Implements(reflect.TypeOf((*json.Unmarshaler)(nil)).Elem()) {
-			jsonBytes, err := json.Marshal(jsonValue)
-			if err != nil {
-				return fmt.Errorf("failed to re-marshal variant for custom unmarshaling: %w", err)
-			}
-
-			newValue := reflect.New(target.Type())
-			if unmarshaler, ok := newValue.Interface().(json.Unmarshaler); ok {
-				if err := unmarshaler.UnmarshalJSON(jsonBytes); err != nil {
-					return fmt.Errorf("custom variant unmarshaling failed: %w", err)
-				}
-				target.Set(newValue.Elem())
-				return nil
-			}
-		}
-
-		return fmt.Errorf("variant unmarshalling not implemented for type %v with tag %s", target.Type(), tag)
+// assignVariantValue decodes a variant from its JSON form
+// {"tag": <constructor>, "value": <payload>}, the shape variantToDynamicValue
+// writes and the ledger converters produce from proto variants.
+//
+// Generated variants are structs with one pointer field per constructor,
+// json-tagged with the constructor name: the field matching the tag gets the
+// payload, every other field stays nil. An empty object is the zero variant
+// (what variantToDynamicValue writes when no constructor is set).
+func (codec *JsonCodec) assignVariantValue(jsonValue interface{}, target reflect.Value, depth int) error {
+	var (
+		m  map[string]any
+		ok bool
+	)
+	if m, ok = jsonValue.(map[string]interface{}); !ok {
+		return fmt.Errorf("expected object for variant, got %T", jsonValue)
 	}
-	return fmt.Errorf("expected object for variant, got %T", jsonValue)
+
+	if len(m) == 0 {
+		target.Set(reflect.Zero(target.Type()))
+		return nil
+	}
+	tag, hasTag := m["tag"].(string)
+	if !hasTag {
+		return fmt.Errorf("variant missing tag field")
+	}
+
+	if target.Kind() == reflect.Struct {
+		return codec.assignVariantConstructor(tag, m["value"], target, depth)
+	}
+
+	// Hand-written variant types that are not structs: use their own
+	// UnmarshalJSON if they have one.
+	if target.Type().Implements(reflect.TypeOf((*json.Unmarshaler)(nil)).Elem()) {
+		jsonBytes, err := json.Marshal(jsonValue)
+		if err != nil {
+			return fmt.Errorf("failed to re-marshal variant for custom unmarshaling: %w", err)
+		}
+
+		newValue := reflect.New(target.Type())
+		if unmarshaler, ok := newValue.Interface().(json.Unmarshaler); ok {
+			if err := unmarshaler.UnmarshalJSON(jsonBytes); err != nil {
+				return fmt.Errorf("custom variant unmarshaling failed: %w", err)
+			}
+			target.Set(newValue.Elem())
+			return nil
+		}
+	}
+
+	return fmt.Errorf("variant unmarshalling not implemented for type %v with tag %s", target.Type(), tag)
+
+}
+
+// assignVariantConstructor sets the constructor field of a generated variant
+// struct whose json name is tag, decoding payload into it.
+func (codec *JsonCodec) assignVariantConstructor(tag string, payload interface{}, target reflect.Value, depth int) error {
+	t := target.Type()
+	for i := 0; i < t.NumField(); i++ {
+		sf := t.Field(i)
+		if !sf.IsExported() {
+			continue
+		}
+		name, _, _ := strings.Cut(sf.Tag.Get("json"), ",")
+		if name == "" {
+			name = sf.Name
+		}
+		if name != tag {
+			continue
+		}
+		decoded := reflect.New(t).Elem()
+		field := decoded.Field(i)
+		if err := codec.assignValue(payload, field, depth); err != nil {
+			return fmt.Errorf("variant %v constructor %s: %w", t, tag, err)
+		}
+		// A constructor without payload (unit, or a nil value) still selects
+		// its field: allocate it so GetVariantTag reports the constructor.
+		if field.Kind() == reflect.Ptr && field.IsNil() {
+			field.Set(reflect.New(field.Type().Elem()))
+		}
+		target.Set(decoded)
+		return nil
+	}
+	return fmt.Errorf("variant %v has no constructor %q", t, tag)
 }
 
 func (codec *JsonCodec) assignEnumValue(jsonValue interface{}, target reflect.Value) error {
